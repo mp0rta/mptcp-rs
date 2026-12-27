@@ -1855,6 +1855,79 @@ impl SegmentHooks for SubflowHooks<'_> {
         walk(seg.options).any(|opt| matches!(opt,
             Ok(TcpOpt::Mptcp(raw)) if matches!(mptcp::parse(raw), Ok(MptcpOption::FastClose { .. }))))
     }
+    /// A data segment outside the subflow's TCP window still reaches the connection level
+    /// through its window (RFC 8684 §3.3.4), but anyone who knows the 4-tuple can send one, so
+    /// it brings no MPTCP signal (§3): its octets count only where a mapping covers them, known
+    /// already (L1487–1494) or the DSS mapping it carries, which must be a valid data mapping
+    /// without DATA_FIN that covers the whole payload and reaches into the receive window. A
+    /// mapping that does not fit is not taken, and is no reason to reset.
+    fn beyond_window(&mut self, seg: &Segment<'_>, ssn: u32) -> bool {
+        let (Some(m), Some(d)) = (&self.conn.negotiation, &mut self.conn.data) else {
+            return false;
+        };
+        if m.state != State::Confirmed || d.fallback || self.sf.joining() {
+            return false;
+        }
+        self.sf.beyond = true;
+        let mut dss = None;
+        for opt in walk(seg.options) {
+            match opt {
+                Err(_) => return true,
+                Ok(TcpOpt::Mptcp(raw)) => match mptcp::parse(raw) {
+                    Ok(MptcpOption::Dss(v)) if dss.is_none() => dss = Some(v),
+                    Err(_) if mptcp::is_signal(raw) => {}
+                    Ok(
+                        MptcpOption::Dss(_)
+                        | MptcpOption::Capable(_)
+                        | MptcpOption::FastClose { .. },
+                    )
+                    | Err(_) => return true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let Some(mapping) = dss.filter(|v| !v.data_fin).and_then(|v| v.mapping) else {
+            return true;
+        };
+        let len = u32::from(mapping.data_len);
+        let off = ssn.wrapping_sub(mapping.ssn);
+        let fits = off < len && len - off >= seg.payload.len() as u32;
+        let dsn = match mapping.dsn {
+            mptcp::Dsn::Dsn32(x) => promote32(x, d.recv.next),
+            mptcp::Dsn::Dsn64(x) => x,
+        };
+        // The whole mapping, not just this payload: a checksum needs octets below `recv.next`.
+        let start = dsn.wrapping_sub(d.recv.next) as i64;
+        let window = d.recv.right_edge.wrapping_sub(d.recv.next) as i64;
+        let reaches = start.saturating_add(i64::from(len)) > 0 && start < window;
+        // As in `on_valid_segment`, without its resets: nothing breaks an MP_FAIL `Waiting`.
+        let other = m.csum && !initial_offset_ok(m.peer_idsn.unwrap(), dsn, mapping.ssn);
+        let waiting = matches!(self.conn.mp_fail, MpFail::Waiting { .. });
+        if !fits
+            || !reaches
+            || mapping.checksum.is_some() != m.csum
+            || (other && waiting)
+            || !self.sf.rx.install(mapping.ssn, dsn, len)
+        {
+            return true;
+        }
+        if let Some(checksum) = mapping.checksum {
+            let map = HoldMap {
+                ssn: mapping.ssn,
+                dsn,
+                len,
+                data_fin: false,
+                checksum,
+            };
+            if !self.sf.hold.install(map) {
+                return true;
+            }
+            d.recv.credit(dsn, dsn.wrapping_add(u64::from(len)));
+        }
+        self.sf.other_offset |= other;
+        true
+    }
     fn delegates_data(&self) -> bool {
         self.conn.data.is_some()
     }
@@ -1901,6 +1974,7 @@ impl SegmentHooks for SubflowHooks<'_> {
         tcp_ack: u32,
         bytes: &[u8],
     ) -> Vec<std::ops::Range<usize>> {
+        let beyond = std::mem::take(&mut self.sf.beyond);
         let csum = self.conn.negotiation.as_ref().unwrap().csum;
         let d = self.conn.data.as_mut().unwrap();
         // With checksums, mapped octets wait in the hold buffer until their mapping verifies
@@ -1947,14 +2021,17 @@ impl SegmentHooks for SubflowHooks<'_> {
                 }
                 at += len;
             } else {
-                // Unmapped bytes are never retained, but count against the reset bound.
+                // Unmapped bytes are never retained, but count against the reset bound; outside
+                // the TCP window they do not count at all (`beyond_window`).
                 let len = self.sf.rx.unmapped_run(pos, bytes.len() - at);
-                self.sf.unmapped = self.sf.unmapped.saturating_add(len);
-                if self.sf.unmapped > self.conn.recv_cap {
-                    self.sf.reset = true;
-                    return Vec::new();
+                if !beyond {
+                    self.sf.unmapped = self.sf.unmapped.saturating_add(len);
+                    if self.sf.unmapped > self.conn.recv_cap {
+                        self.sf.reset = true;
+                        return Vec::new();
+                    }
+                    accepted.push(at..at + len);
                 }
-                accepted.push(at..at + len);
                 at += len;
             }
         }

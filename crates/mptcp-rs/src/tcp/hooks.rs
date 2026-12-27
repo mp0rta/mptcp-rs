@@ -58,6 +58,12 @@ pub trait SegmentHooks {
     fn requires_tcp_sequence_check(&self, _seg: &crate::wire::packet::Segment<'_>) -> bool {
         false
     }
+    /// A delegated segment outside the TCP window, whose payload starts at relative SSN `ssn`:
+    /// whether the payload still goes to `receive_data`. Nothing else of the segment is used:
+    /// `on_valid_segment` is not called and its ACK field is ignored.
+    fn beyond_window(&mut self, _seg: &crate::wire::packet::Segment<'_>, _ssn: u32) -> bool {
+        false
+    }
     /// Accepted byte ranges in this payload, independently of retained payload memory.
     fn receive_data(
         &mut self,
