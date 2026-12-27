@@ -1064,9 +1064,11 @@ fn write_boundary_does_not_bypass_sender_sws_and_timeout_releases_whole_window()
     );
 }
 
+/// A peer MSS below 48 is used as 48 (`MIN_SND_MSS`), so the padded DSS and a SACK block (40
+/// octets) leave room for payload, and the mapping covers it.
 #[test]
 fn padded_dss_and_sack_fit_tiny_mss_and_mapping_splits() {
-    for mss in [28u16, 29, 40, 64] {
+    for mss in [28u16, 29, 40, 48, 64] {
         let mut ep = Endpoint::new(ChaCha20Rng::seed_from_u64(21));
         let h = open(&mut ep);
         let bytes = transmit(&mut ep, Instant::from_nanos(0));
@@ -1090,16 +1092,11 @@ fn padded_dss_and_sack_fit_tiny_mss_and_mapping_splits() {
         transmit(&mut ep, Instant::from_nanos(2));
         let mut wire = [0; 1500];
         let n = ep.poll_transmit(Instant::from_nanos(2), &mut wire);
-        if mss == 28 {
-            assert!(n.is_none());
-            continue;
-        }
-        let seg = packet::parse(&wire[..n.unwrap()]).unwrap();
-        assert!(seg.options.len() + seg.payload.len() <= usize::from(mss));
-        assert_eq!(seg.options.len(), if mss > 40 { 40 } else { 28 });
-        if mss > 40 {
-            assert!(walk(seg.options).any(|o| matches!(o, Ok(TcpOpt::Sack(_)))));
-        }
+        let seg = packet::parse(&wire[..n.expect("data goes out")]).unwrap();
+        assert!(!seg.payload.is_empty());
+        assert!(seg.options.len() + seg.payload.len() <= usize::from(mss.max(48)));
+        assert_eq!(seg.options.len(), 40);
+        assert!(walk(seg.options).any(|o| matches!(o, Ok(TcpOpt::Sack(_)))));
         let MptcpOption::Dss(d) = mptcp::parse(mpc(seg.options)[0]).unwrap() else {
             panic!()
         };

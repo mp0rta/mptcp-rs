@@ -211,3 +211,37 @@ fn endpoint_and_connection_are_send() {
     assert_send::<mptcp_rs::Endpoint<rand_chacha::ChaCha20Rng>>();
     assert_send::<mptcp_rs::Connection>();
 }
+
+/// A peer MSS below 48 is used as 48 (Linux's `tcp_min_snd_mss`): a peer cannot make each data
+/// segment carry one octet (CVE-2019-11479). 48 and above are taken as advertised.
+#[test]
+fn tiny_peer_mss_is_raised_to_48() {
+    for (mss, want) in [(0u16, 48), (1, 48), (47, 48), (48, 48), (100, 100)] {
+        let mut ep = endpoint(9);
+        let cfg = mptcp_rs::ConnectConfig::default();
+        let h = ep
+            .connect(t(1), local_ip(false), peer_addr(false), cfg)
+            .unwrap();
+        let syn = expect_syn(&drain(&mut ep, t(1)));
+        let m = mss.to_be_bytes();
+        let synack = pkt(
+            syn.dst,
+            syn.src,
+            SeqNum(5000),
+            syn.seq.wrapping_add(1),
+            TcpFlags::SYN | TcpFlags::ACK,
+            &[2, 4, m[0], m[1]],
+            &[],
+        );
+        ep.handle_packet(t(1), &synack);
+        expect_ack(&drain(&mut ep, t(1)), 5001);
+        let c = ep.connection(h).unwrap();
+        c.set_nodelay(true);
+        assert_eq!(c.write(&[7; 300]), Ok(300));
+        let sizes: Vec<_> = (drain(&mut ep, t(1)).iter())
+            .map(|p| parse_owned(p).payload.len())
+            .collect();
+        assert_eq!(sizes[0], want, "MSS {mss}: {sizes:?}");
+        assert!(sizes.iter().all(|&n| n <= want), "MSS {mss}: {sizes:?}");
+    }
+}
