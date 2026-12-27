@@ -26,6 +26,12 @@ use crate::wire::tcp_options::{self, TcpOpt};
 /// RFC 9293 MUST-23: R2 for a SYN is at least 3 minutes.
 const MIN_R2_SYN: Duration = Duration::from_secs(180);
 const MAX_WS_SHIFT: u8 = 14;
+/// The smallest send MSS, whatever the peer advertises: Linux's `tcp_min_snd_mss` default
+/// (CVE-2019-11479). A smaller one would cost a segment per octet or two, and MPTCP data
+/// segments take up to 40 octets of it for options. Not RFC 9293's 536 default: our IPv4
+/// packets have DF set, so a peer behind a smaller link (we accept an MTU down to 68) would
+/// lose every segment.
+const MIN_SND_MSS: u16 = 48;
 /// Persist interval cap (RFC 9293 SHLD-30 leaves it open; same as the RTO cap).
 const MAX_PERSIST: Duration = Duration::from_secs(60);
 /// Sender SWS override timeout (RFC 9293 §3.8.6.2.1 rule 4).
@@ -2515,12 +2521,13 @@ impl Tcb {
         self.cfg.mtu.saturating_sub(if self.v6 { 60 } else { 40 })
     }
 
-    /// Spec §3: min(peer's MSS option, or 536 / 1220 when absent; our MTU-derived MSS). TCP
-    /// option bytes are subtracted by `poll_data` when SACK accompanies data.
+    /// Spec §3: min(peer's MSS option raised to `MIN_SND_MSS`, or 536 / 1220 when absent; our
+    /// MTU-derived MSS). TCP option bytes are subtracted by `poll_data` when SACK accompanies
+    /// data.
     fn eff_mss_for(&self, peer: Option<u16>) -> u16 {
         let peer = peer.unwrap_or(if self.v6 { 1220 } else { 536 });
-        // ponytail: a peer MSS of 0 would stall the send path; used as 1.
-        peer.min(self.mss_option()).max(1)
+        // At least 1: a `Tcb` built with an MTU below the headers has no MSS of its own.
+        peer.max(MIN_SND_MSS).min(self.mss_option()).max(1)
     }
 }
 
