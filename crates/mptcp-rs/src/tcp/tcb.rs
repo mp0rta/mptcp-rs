@@ -1478,12 +1478,16 @@ impl Tcb {
             self.ack_due = true;
             return Reaction::None;
         }
-        // First: an unacceptable segment draws an ACK and is dropped.
+        // First: an unacceptable segment draws an ACK and is dropped. A delegated one may still
+        // bring its payload to the connection level (`beyond_window`), but nothing else of it
+        // counts, neither its ACK field nor its options: they come from anyone who knows the
+        // 4-tuple (RFC 8684 §3: TCP validity checks before any MPTCP signal, RFC 5961).
         let delegated = h.delegates_data()
             && !seg.payload.is_empty()
             && !seg.flags.contains(TcpFlags::SYN)
             && !h.requires_tcp_sequence_check(seg);
-        if !delegated && !self.acceptable(seg) {
+        // A delegated segment that takes the closed-window allowance goes on as acceptable.
+        if !self.acceptable(seg) && !(delegated && self.closed_window_ack(seg, h)) {
             self.ack_due = true;
             if seg.flags.contains(TcpFlags::ACK)
                 && !seg.flags.contains(TcpFlags::SYN)
@@ -1491,18 +1495,16 @@ impl Tcb {
             {
                 self.record_dsack(seg);
             }
-            // "If the RCV.WND is zero, ... special allowance should be made to accept valid
-            // ACKs": with our window closed, the ACK field of a segment from RCV.NXT up to one
-            // past the largest edge is still processed; its text is not. One past: a one-octet
-            // probe into the closed window (RFC 9293 §3.8.6.1) moves the peer's SND.NXT there.
-            let ack_only = seg.flags.contains(TcpFlags::ACK) && !seg.flags.contains(TcpFlags::SYN);
-            let edge = self.rcv_right_edge.wrapping_add(1);
-            if ack_only
-                && !h.requires_tcp_sequence_check(seg)
-                && self.rcv_nxt.le(seg.seq)
-                && seg.seq.le(edge)
-                && self.window_offer(h).0 == 0
-            {
+            if delegated {
+                let off = self.rcv_nxt.distance(seg.seq);
+                let ssn = (self.rcv_ssn as u32).wrapping_add_signed(off);
+                if seg.flags.contains(TcpFlags::ACK)
+                    && !self.fin_received
+                    && h.beyond_window(seg, ssn)
+                {
+                    self.on_delegated_text(seg, h);
+                }
+            } else if self.closed_window_ack(seg, h) {
                 if let ControlFlow::Break(r) = self.on_ack(seg, now, h) {
                     return r;
                 }
@@ -1587,6 +1589,20 @@ impl Tcb {
             return Reaction::None;
         }
         self.terminate(CloseReason::Reset, now)
+    }
+
+    /// "If the RCV.WND is zero, ... special allowance should be made to accept valid ACKs":
+    /// with our window closed, the ACK field of an unacceptable segment from RCV.NXT up to one
+    /// past the largest edge is still processed; its text is not. One past: a one-octet probe
+    /// into the closed window (RFC 9293 §3.8.6.1) moves the peer's SND.NXT there.
+    fn closed_window_ack(&self, seg: &Segment, h: &impl Hooks) -> bool {
+        let ack_only = seg.flags.contains(TcpFlags::ACK) && !seg.flags.contains(TcpFlags::SYN);
+        let edge = self.rcv_right_edge.wrapping_add(1);
+        ack_only
+            && !h.requires_tcp_sequence_check(seg)
+            && self.rcv_nxt.le(seg.seq)
+            && seg.seq.le(edge)
+            && self.window_offer(h).0 == 0
     }
 
     /// RFC 9293 Table 6, against the largest window advertised (RFC 7323 §2.4 rule 1).

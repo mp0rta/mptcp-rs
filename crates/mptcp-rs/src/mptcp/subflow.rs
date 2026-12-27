@@ -76,6 +76,9 @@ pub(crate) struct SubflowMp {
     /// With checksums, the octets of mappings not yet verified (M4b spec G7).
     pub hold: Hold,
     pub unmapped: usize,
+    /// The segment `receive_data` takes lies outside the TCP window: only its mapped octets
+    /// count (`SegmentHooks::beyond_window`).
+    pub beyond: bool,
     pub reset: bool,
     /// The options the RST that `reset` makes due carries: MP_TCPRST (M3 spec §3.4), after
     /// MP_FAIL for a checksum failure (M4b spec G11, G20).
@@ -169,6 +172,7 @@ impl SubflowMp {
             rx: RxMaps::new(1024),
             hold: Hold::default(),
             unmapped: 0,
+            beyond: false,
             reset: false,
             reset_option: None,
             dss_confirmed: false,

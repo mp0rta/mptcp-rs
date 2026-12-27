@@ -579,7 +579,28 @@ fn dsn_receive_bypasses_ssn_window_and_acks_only_dsn_window_bytes() {
     let bytes = transmit(&mut ep, Instant::from_nanos(0));
     let syn = packet::parse(&bytes).unwrap();
     reply(&mut ep, &syn, &capable(1, CAP_H), syn.seq.wrapping_add(1));
-    transmit(&mut ep, Instant::from_nanos(1));
+    let bytes = transmit(&mut ep, Instant::from_nanos(1));
+    let MptcpOption::Capable(keys) =
+        mptcp::parse(mpc(packet::parse(&bytes).unwrap().options)[0]).unwrap()
+    else {
+        panic!()
+    };
+    // Confirmed first: a segment outside the TCP window confirms nothing.
+    let local = crate::crypto::key_token_idsn(keys.sender_key.unwrap()).1;
+    let confirm = data_ack(local.wrapping_add(1));
+    input(
+        &mut ep,
+        &Segment {
+            src: syn.dst,
+            dst: syn.src,
+            seq: SeqNum(5001),
+            ack: syn.seq.wrapping_add(1),
+            flags: TcpFlags::ACK,
+            wnd: 1234,
+            options: &confirm,
+            payload: &[],
+        },
+    );
     let dsn = crate::crypto::key_token_idsn(PEER_KEY).1.wrapping_add(1);
     // A fresh SSN outside the last subflow window carries the in-order connection head.
     let opts = mapping(5_000_000, dsn, 3);
@@ -762,6 +783,75 @@ fn conflicting_mapping_resets_only_after_tcp_validity() {
     assert_eq!(ep.poll_event(), Some((h, initial_down(CloseReason::Reset))));
     assert_eq!(ep.conns[&h].subflows[0].tcb.state(), TcpState::Closed);
     assert!(ep.conns[&h].hooks.retained());
+}
+
+/// A data segment far outside the TCP window with an ACK below SND.UNA carries no MPTCP signal
+/// (RFC 8684 §3: TCP validity checks first, RFC 5961): no MP_PRIO, fallback, reset or DATA_FIN.
+/// At RCV.NXT each of them acts.
+#[test]
+fn signals_act_only_on_tcp_acceptable_segments() {
+    let encode = |o: MptcpOption| {
+        let mut out = [1; 40];
+        let n = mptcp::encode(&o, &mut out).unwrap();
+        out[..n.next_multiple_of(4)].to_vec()
+    };
+    let dss = |data_fin, ssn, data_len, checksum| {
+        let dsn = mptcp::Dsn::Dsn64(crate::crypto::key_token_idsn(PEER_KEY).1.wrapping_add(1));
+        let mapping = mptcp::Mapping {
+            dsn,
+            ssn,
+            data_len,
+            checksum,
+        };
+        encode(MptcpOption::Dss(mptcp::Dss {
+            data_fin,
+            data_ack: None,
+            mapping: Some(mapping),
+        }))
+    };
+    // An MP_CAPABLE with data parameters and other keys, a mapping without the checksum that
+    // is used: both reset the subflow.
+    let other_keys = MptcpOption::Capable(MpCapable {
+        version: 1,
+        flags: CAP_H | mptcp::CAP_A,
+        sender_key: Some(1),
+        receiver_key: Some(2),
+        data_len: Some(1),
+        checksum: Some(0),
+    });
+    for (csum, options) in [
+        (true, encode(MptcpOption::Prio { backup: true })),
+        (true, dss(false, 1, 0, Some(0))),
+        (true, encode(MptcpOption::Fail { dsn: 1 })),
+        (true, encode(other_keys)),
+        (true, dss(false, 1, 1, None)),
+        (false, dss(true, 0, 1, None)),
+    ] {
+        let outcome = |outside: bool| {
+            let cfg = checksums_cfg(csum);
+            let (mut ep, h, syn, _) = connected_cfg("10.0.0.1", "10.0.0.2:80", cfg, None, false);
+            open_window(&mut ep, &syn, h);
+            while ep.poll_event().is_some() {}
+            let mut seg = peer_data(&syn, 5001, &options, b"x");
+            if outside {
+                seg.seq = SeqNum(5001 + (1 << 30));
+                seg.ack = SeqNum(seg.ack.0.wrapping_sub(1 << 30));
+            }
+            input(&mut ep, &seg);
+            let (mut out, mut rst) = ([0; 1500], false);
+            while let Some(n) = ep.poll_transmit(Instant::from_nanos(3), &mut out) {
+                rst |= packet::parse(&out[..n])
+                    .unwrap()
+                    .flags
+                    .contains(TcpFlags::RST);
+            }
+            let events: Vec<_> = std::iter::from_fn(|| ep.poll_event()).collect();
+            (events, rst, ep.connection(h).unwrap().read(&mut [0; 8]))
+        };
+        let quiet = (vec![], false, Err(crate::ReadError::WouldBlock));
+        assert_ne!(outcome(false), quiet, "{options:?}");
+        assert_eq!(outcome(true), quiet, "{options:?}");
+    }
 }
 
 #[test]
