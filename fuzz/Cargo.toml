@@ -28,3 +28,10 @@ path = "fuzz_targets/handle_packet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "server_packet"
+path = "fuzz_targets/server_packet.rs"
+test = false
+doc = false
+bench = false

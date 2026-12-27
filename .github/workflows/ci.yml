@@ -39,6 +39,7 @@ jobs:
       - run: cargo install cargo-fuzz --locked --version 0.13.2
       - run: cargo fuzz run mptcp_option -- -max_total_time=60
       - run: cargo fuzz run handle_packet -- -max_total_time=60
+      - run: cargo fuzz run server_packet -- -max_total_time=60
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
